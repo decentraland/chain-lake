@@ -60,8 +60,6 @@ export class NodeBehind extends RpcTrouble {}
  * It still assumes the node returned the header and logs from the same view of the chain.
  */
 export async function getLogs(rpc: RpcClient, filter: { address?: string[]; topics?: (string[] | null)[] }, from: number, to: number, upperHashes = new Map<number, string>()): Promise<RpcLog[]> {
-  // The header first: a node answers a batch in order, so a node that has block `to` when it answers
-  // the header still has it when it answers the logs after it.
   const [upper, logs] = await rpc.batch<RpcBlock | RpcLog[]>([
     { method: 'eth_getBlockByNumber', params: [hex(to), false] },
     { method: 'eth_getLogs', params: [{ ...filter, fromBlock: hex(from), toBlock: hex(to) }] },
