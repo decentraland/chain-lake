@@ -33,6 +33,7 @@ export interface RpcTransaction {
 }
 
 export const hex = (n: number) => '0x' + n.toString(16)
+const blockHash = (value: unknown) => typeof value === 'string' && /^0x[0-9a-f]{64}$/i.test(value)
 export const int = (h: string) => parseInt(h, 16)
 
 /** The answers of a provider that mean "ask for a smaller range"; a rate limit is not one of them. */
@@ -55,7 +56,8 @@ export class NodeBehind extends RpcTrouble {}
  *
  * The header of `to` is asked first, in the same batch. A node behind `to` may answer eth_getLogs with the
  * logs it has so far and no error, but it answers that header with null, so the range is refused
- * and asked again. This holds when a batch is answered by one node, as it is behind a load balancer.
+ * and asked again. Matching this header against a later read catches a fork between reads.
+ * It still assumes the node returned the header and logs from the same view of the chain.
  */
 export async function getLogs(rpc: RpcClient, filter: { address?: string[]; topics?: (string[] | null)[] }, from: number, to: number, upperHashes = new Map<number, string>()): Promise<RpcLog[]> {
   // The header first: a node answers a batch in order, so a node that has block `to` when it answers
@@ -71,7 +73,7 @@ export async function getLogs(rpc: RpcClient, filter: { address?: string[]; topi
     return [...(await getLogs(rpc, filter, from, mid, upperHashes)), ...(await getLogs(rpc, filter, mid + 1, to, upperHashes))]
   }
   if (!upper || upper instanceof RpcError) throw new NodeBehind(`the node answering has no block ${to} yet`)
-  if (Array.isArray(upper) || upper.number !== hex(to) || !upper.hash || typeof upper.hash !== 'string' || !Array.isArray(logs)) {
+  if (Array.isArray(upper) || upper.number !== hex(to) || !blockHash(upper.hash) || !Array.isArray(logs)) {
     throw new RpcTrouble(`invalid logs batch for blocks ${from}-${to}`)
   }
   // An empty result has no log hash to check. Keep its header too, even across address groups and splits.
@@ -222,8 +224,13 @@ export async function fetchRange(rpc: RpcClient, addresses: string[], perCall: n
   const verify = everyBlock || upperHashes.size <= 1 ? numbers : [...new Set([...numbers, ...upperHashes.keys()])]
   const headers = await getHeaders(rpc, verify)
   for (const [height, hash] of upperHashes) {
-    const header = headers.get(height)
-    if (header?.number !== hex(height) || header.hash !== hash) throw new ForkedLog(`logs batch disagrees with header at block ${height}`)
+    if (headers.get(height)?.hash !== hash) throw new ForkedLog(`logs batch disagrees with header at block ${height}`)
+  }
+  // Two split ranges may each agree with their own reread but belong to different forks.
+  for (const [height, header] of headers) {
+    if (header.number !== hex(height) || !blockHash(header.hash)) throw new RpcTrouble(`invalid header at block ${height}`)
+    const previous = headers.get(height - 1)
+    if (previous && header.parentHash !== previous.hash) throw new ForkedLog(`broken parent link at block ${height}`)
   }
   const transactions = await getTransactions(rpc, [...new Set(logs.map((l) => l.transactionHash))])
   return assemble(numbers, headers, logs, transactions)

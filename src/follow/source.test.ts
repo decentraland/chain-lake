@@ -14,6 +14,8 @@ const PROXY_CREATED = '0x' + 'cf'.repeat(32)
 const hex = (n: number) => '0x' + n.toString(16)
 const word = (address: string) => '0x' + '0'.repeat(24) + address.slice(2)
 
+const blockHash = (n: number) => '0x' + hex(n).slice(2).padStart(64, '0')
+
 interface FakeLog {
   address: string
   block: number
@@ -23,14 +25,13 @@ interface FakeLog {
 }
 
 /** A chain of a few blocks behind an RpcClient, with a provider limit on eth_getLogs ranges. */
-function fakeRpc(logs: FakeLog[], options: { maxRange?: number; corruptHashOf?: number; headAt?: number; error?: string; movedTx?: string } = {}) {
+function fakeRpc(logs: FakeLog[], options: { maxRange?: number; corruptHashOf?: number; headAt?: number; error?: string; movedTx?: string; brokenParent?: number; shortHash?: number } = {}) {
   const calls: string[] = []
-  const blockHash = (n: number) => `0xhash${n}`
   const answer = (c: RpcCall): unknown => {
     if (c.method === 'eth_getBlockByNumber') {
       const n = c.params[0] === 'finalized' ? 100 : parseInt(c.params[0] as string, 16)
       if (options.headAt !== undefined && n > options.headAt) return null
-      return { number: hex(n), hash: blockHash(n), parentHash: blockHash(n - 1), timestamp: hex(1000 + n) }
+      return { number: hex(n), hash: n === options.shortHash ? '0x1' : blockHash(n), parentHash: blockHash(n === options.brokenParent ? 1000 : n - 1), timestamp: hex(1000 + n) }
     }
     if (c.method === 'eth_getTransactionByHash') {
       const log = logs.find((l) => l.tx === c.params[0])!
@@ -145,7 +146,7 @@ function forkedBatch(height: number, maxRange?: number) {
   client.batch = async <T>(calls: RpcCall[]) => {
     const rows = await batch<T>(calls)
     if (!changed && calls[1]?.method === 'eth_getLogs' && calls[0].params[0] === hex(height) && Array.isArray(rows[1])) {
-      rows[0] = { number: hex(height), hash: '0xold' } as T
+      rows[0] = { number: hex(height), hash: blockHash(1000) } as T
       changed = true
     }
     return rows
@@ -159,7 +160,7 @@ test('an empty logs batch from another fork cannot advance the range, and a fres
   assert.deepEqual(saved, [])
   assert.equal(registry.height, 9)
   const blocks = await s.range(10, 20)
-  assert.deepEqual(blocks.map(b => b.header.hash), ['0xhash20'])
+  assert.deepEqual(blocks.map(b => b.header.hash), [blockHash(20)])
 })
 
 test('checking several groups uses the existing range header only once', async () => {
@@ -182,6 +183,16 @@ test('even an empty first half must agree with the header at its own upper bound
   await assert.rejects(fetchRange(forkedBatch(11, 2), [STATIC], 1, 10, 13), ForkedLog)
   const blocks = await fetchRange(fakeRpc([], { maxRange: 2 }).client, [STATIC], 1, 10, 13)
   assert.deepEqual(blocks.map(b => b.header.number), [13], 'verification alone does not publish an intermediate block')
+})
+
+test('adjacent split endpoints must link even when each empty batch matches its own header', async () => {
+  const { client } = fakeRpc([], { maxRange: 1, brokenParent: 11 })
+  await assert.rejects(fetchRange(client, [STATIC], 1, 10, 11), /broken parent link/)
+})
+
+test('matching truncated hashes are not evidence of the same block', async () => {
+  const { client } = fakeRpc([], { shortHash: 11 })
+  await assert.rejects(fetchRange(client, [STATIC], 1, 10, 11), /invalid logs batch/)
 })
 
 test('a log whose block hash differs from its header is refused', async () => {
