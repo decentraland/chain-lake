@@ -33,6 +33,7 @@ export interface RpcTransaction {
 }
 
 export const hex = (n: number) => '0x' + n.toString(16)
+const blockHash = (value: unknown) => typeof value === 'string' && /^0x[0-9a-f]{64}$/i.test(value)
 export const int = (h: string) => parseInt(h, 16)
 
 /** The answers of a provider that mean "ask for a smaller range"; a rate limit is not one of them. */
@@ -55,12 +56,11 @@ export class NodeBehind extends RpcTrouble {}
  *
  * The header of `to` is asked first, in the same batch. A node behind `to` may answer eth_getLogs with the
  * logs it has so far and no error, but it answers that header with null, so the range is refused
- * and asked again. This holds when a batch is answered by one node, as it is behind a load balancer.
+ * and asked again. Matching this header against a later read catches a fork between reads.
+ * It still assumes the node returned the header and logs from the same view of the chain.
  */
-export async function getLogs(rpc: RpcClient, filter: { address?: string[]; topics?: (string[] | null)[] }, from: number, to: number): Promise<RpcLog[]> {
-  // The header first: a node answers a batch in order, so a node that has block `to` when it answers
-  // the header still has it when it answers the logs after it.
-  const [upper, logs] = await rpc.batch<unknown>([
+export async function getLogs(rpc: RpcClient, filter: { address?: string[]; topics?: (string[] | null)[] }, from: number, to: number, upperHashes = new Map<number, string>()): Promise<RpcLog[]> {
+  const [upper, logs] = await rpc.batch<RpcBlock | RpcLog[]>([
     { method: 'eth_getBlockByNumber', params: [hex(to), false] },
     { method: 'eth_getLogs', params: [{ ...filter, fromBlock: hex(from), toBlock: hex(to) }] },
   ])
@@ -68,17 +68,23 @@ export async function getLogs(rpc: RpcClient, filter: { address?: string[]; topi
     if (tooManyAddresses(logs)) throw new RpcRejected(`the node takes fewer addresses per call than ${filter.address?.length}: lower ADDRESSES_PER_CALL (${logs.message})`)
     if (!rangeTooWide(logs) || from === to) throw logs
     const mid = Math.floor((from + to) / 2)
-    return [...(await getLogs(rpc, filter, from, mid)), ...(await getLogs(rpc, filter, mid + 1, to))]
+    return [...(await getLogs(rpc, filter, from, mid, upperHashes)), ...(await getLogs(rpc, filter, mid + 1, to, upperHashes))]
   }
   if (!upper || upper instanceof RpcError) throw new NodeBehind(`the node answering has no block ${to} yet`)
-  return logs as RpcLog[]
+  if (Array.isArray(upper) || upper.number !== hex(to) || !blockHash(upper.hash) || !Array.isArray(logs)) {
+    throw new RpcTrouble(`invalid logs batch for blocks ${from}-${to}`)
+  }
+  // An empty result has no log hash to check. Keep its header too, even across address groups and splits.
+  if (upperHashes.has(to) && upperHashes.get(to) !== upper.hash) throw new ForkedLog(`logs batches disagree on block ${to}`)
+  upperHashes.set(to, upper.hash)
+  return logs
 }
 
 /** The logs of `addresses` in [from, to], asked in groups the provider accepts. */
-export async function followedLogs(rpc: RpcClient, addresses: string[], perCall: number, from: number, to: number): Promise<RpcLog[]> {
+export async function followedLogs(rpc: RpcClient, addresses: string[], perCall: number, from: number, to: number, upperHashes = new Map<number, string>()): Promise<RpcLog[]> {
   const logs: RpcLog[] = []
   for (let i = 0; i < addresses.length; i += perCall) {
-    logs.push(...(await getLogs(rpc, { address: addresses.slice(i, i + perCall) }, from, to)))
+    logs.push(...(await getLogs(rpc, { address: addresses.slice(i, i + perCall) }, from, to, upperHashes)))
   }
   return logs.filter((l) => !l.removed)
 }
@@ -207,11 +213,23 @@ export async function fetchFollowing(
 
 /** Logs, headers and transactions of [from, to] for `addresses`, with the header of `to` always present. */
 export async function fetchRange(rpc: RpcClient, addresses: string[], perCall: number, from: number, to: number, everyBlock = false): Promise<LakeBlock[]> {
-  const logs = await followedLogs(rpc, addresses, perCall, from, to)
+  const upperHashes = new Map<number, string>()
+  const logs = await followedLogs(rpc, addresses, perCall, from, to, upperHashes)
   const numbers = everyBlock
     ? Array.from({ length: to - from + 1 }, (_, i) => from + i)
     : [...new Set([...logs.map((l) => int(l.blockNumber)), to])].sort((a, b) => a - b)
-  const headers = await getHeaders(rpc, numbers)
+  // Read split endpoints once for verification without adding empty blocks to sparse output.
+  const verify = everyBlock || upperHashes.size <= 1 ? numbers : [...new Set([...numbers, ...upperHashes.keys()])]
+  const headers = await getHeaders(rpc, verify)
+  for (const [height, hash] of upperHashes) {
+    if (headers.get(height)?.hash !== hash) throw new ForkedLog(`logs batch disagrees with header at block ${height}`)
+  }
+  // Two split ranges may each agree with their own reread but belong to different forks.
+  for (const [height, header] of headers) {
+    if (header.number !== hex(height) || !blockHash(header.hash)) throw new RpcTrouble(`invalid header at block ${height}`)
+    const previous = headers.get(height - 1)
+    if (previous && header.parentHash !== previous.hash) throw new ForkedLog(`broken parent link at block ${height}`)
+  }
   const transactions = await getTransactions(rpc, [...new Set(logs.map((l) => l.transactionHash))])
   return assemble(numbers, headers, logs, transactions)
 }

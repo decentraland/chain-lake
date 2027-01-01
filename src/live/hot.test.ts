@@ -13,6 +13,8 @@ const PROXY_CREATED = '0x' + 'cf'.repeat(32)
 const EVENT = '0x' + '01'.repeat(32)
 const hex = (n: number) => '0x' + n.toString(16)
 
+const hash = (fork: string, n: number) => '0x' + fork + String(n).padStart(63, '0')
+
 interface FakeBlock {
   hash: string
   parentHash: string
@@ -35,7 +37,7 @@ class FakeChain {
   }
 
   private set(n: number, fork: string, logs: FakeBlock['logs']) {
-    this.blocks.set(n, { hash: `0x${fork}${n}`, parentHash: this.blocks.get(n - 1)?.hash ?? '0xgenesis', logs })
+    this.blocks.set(n, { hash: hash(fork, n), parentHash: this.blocks.get(n - 1)?.hash ?? '0xgenesis', logs })
   }
 
   client(): RpcClient {
@@ -92,7 +94,7 @@ test('hot blocks run from the finalized base to the chain head', async () => {
   const { hot } = setup(chain, 15)
   await hot.poll()
 
-  assert.deepEqual(hot.head(), { number: 20, hash: '0xa20' })
+  assert.deepEqual(hot.head(), { number: 20, hash: hash('a', 20) })
   assert.equal(hot.size, 5)
   const page = hot.page(query, 16, 20)!
   assert.deepEqual(page.logs.map((l) => l.block_number), [18])
@@ -106,14 +108,14 @@ test('hot blocks finalized while a request waited are left to the finalized bloc
   await hot.poll()
 
   // The follower finalizes up to block 19 before the next poll trims the hot blocks.
-  Object.assign(base, { height: 19, hash: '0xa19' })
+  Object.assign(base, { height: 19, hash: hash('a', 19) })
   assert.equal(hot.page(query, 16, 20), undefined, 'block 16 is no longer hot')
   assert.deepEqual(hot.page(query, 20, 20)!.upper.number, 20)
 
   // Nor is the head ever reported below the base.
   chain.extend(22)
-  Object.assign(base, { height: 21, hash: '0xa21' })
-  assert.deepEqual(hot.head(), { number: 21, hash: '0xa21' })
+  Object.assign(base, { height: 21, hash: hash('a', 21) })
+  assert.deepEqual(hot.head(), { number: 21, hash: hash('a', 21) })
 })
 
 test('a reorg rebuilds the hot blocks from the base, with the new fork', async () => {
@@ -126,8 +128,8 @@ test('a reorg rebuilds the hot blocks from the base, with the new fork', async (
   chain.extend(22, 'b')
   await hot.poll()
 
-  assert.deepEqual(hot.head(), { number: 22, hash: '0xb22' })
-  assert.equal(hot.hashOf(18), '0xb18')
+  assert.deepEqual(hot.head(), { number: 22, hash: hash('b', 22) })
+  assert.equal(hot.hashOf(18), hash('b', 18))
   assert.deepEqual(hot.page(query, 16, 22)!.logs.map((l) => l.block_number), [19])
 })
 
@@ -148,7 +150,7 @@ test('hot blocks are not served while the follower is far behind the head', asyn
   const { hot } = setup(chain, 100, 50)
   await hot.poll()
   assert.equal(hot.size, 0)
-  assert.deepEqual(hot.head(), { number: 100, hash: '0xa100' })
+  assert.deepEqual(hot.head(), { number: 100, hash: hash('a', 100) })
 })
 
 test('a contract created in a hot block has its logs from that same block', async () => {
@@ -169,18 +171,18 @@ test('a reorg that does not make the chain longer is still noticed', async () =>
   chain.extend(20, 'a')
   const { hot } = setup(chain, 15)
   await hot.poll()
-  assert.deepEqual(hot.head(), { number: 20, hash: '0xa20' })
+  assert.deepEqual(hot.head(), { number: 20, hash: hash('a', 20) })
 
   // The head is replaced at the same height.
   chain.reorg(20, 'b')
   await hot.poll()
-  assert.deepEqual(hot.head(), { number: 20, hash: '0xb20' })
+  assert.deepEqual(hot.head(), { number: 20, hash: hash('b', 20) })
 
   // And then by a shorter branch.
   chain.reorg(19, 'c')
   chain.latest = 19
   await hot.poll()
-  assert.deepEqual(hot.head(), { number: 19, hash: '0xc19' })
+  assert.deepEqual(hot.head(), { number: 19, hash: hash('c', 19) })
 })
 
 test('hot blocks never answer for heights the follower has finalized', async () => {
@@ -188,10 +190,10 @@ test('hot blocks never answer for heights the follower has finalized', async () 
   chain.extend(20, 'a')
   const { hot, base } = setup(chain, 15)
   await hot.poll()
-  Object.assign(base, { height: 18, hash: '0xa18' })
+  Object.assign(base, { height: 18, hash: hash('a', 18) })
   assert.equal(hot.hashOf(17), undefined)
   assert.equal(hot.hashOf(18), undefined)
-  assert.equal(hot.hashOf(19), '0xa19')
+  assert.equal(hot.hashOf(19), hash('a', 19))
 })
 
 test('hot blocks that no longer hang from the finalized base are not served until the next poll', async () => {
@@ -202,15 +204,15 @@ test('hot blocks that no longer hang from the finalized base are not served unti
 
   // The follower finalizes block 16 of another branch before the next hot poll.
   chain.reorg(16, 'b')
-  Object.assign(base, { height: 16, hash: '0xb16' })
-  assert.deepEqual(hot.head(), { number: 16, hash: '0xb16' }, 'no hot head from the branch that lost')
+  Object.assign(base, { height: 16, hash: hash('b', 16) })
+  assert.deepEqual(hot.head(), { number: 16, hash: hash('b', 16) }, 'no hot head from the branch that lost')
   assert.equal(hot.hashOf(17), undefined)
   assert.equal(hot.page(query, 17, 20), undefined, 'a client continuing from B16 never gets A17-A20')
   assert.equal(hot.size, 0)
 
   await hot.poll()
-  assert.deepEqual(hot.head(), { number: 20, hash: '0xb20' })
-  assert.equal(hot.page(query, 17, 20)!.upper.hash, '0xb20')
+  assert.deepEqual(hot.head(), { number: 20, hash: hash('b', 20) })
+  assert.equal(hot.page(query, 17, 20)!.upper.hash, hash('b', 20))
 })
 
 test('a fork answer takes the hashes the fork check holds, not a node behind them', async () => {
@@ -219,14 +221,14 @@ test('a fork answer takes the hashes the fork check holds, not a node behind the
   const { hot } = setup(chain, 15)
   chain.reorg(17, 'b')
   await hot.poll()
-  assert.equal(hot.hashOf(19), '0xb19')
+  assert.equal(hot.hashOf(19), hash('b', 19))
 
   // The node that answers next is still on the branch that lost.
   chain.reorg(17, 'a')
   const blocks = await hot.previousBlocks(19, (n) => hot.hashOf(n), 10)
   assert.deepEqual(
     blocks.map((b) => b.hash),
-    ['0xa10', '0xa11', '0xa12', '0xa13', '0xa14', '0xa15', '0xa16', '0xb17', '0xb18', '0xb19']
+    [hash('a', 10), hash('a', 11), hash('a', 12), hash('a', 13), hash('a', 14), hash('a', 15), hash('a', 16), hash('b', 17), hash('b', 18), hash('b', 19)]
   )
 })
 
@@ -236,14 +238,14 @@ test('a kept fork answer is not reused once the fork check holds another hash', 
   const { hot } = setup(chain, 15)
   await hot.poll()
   const known = (n: number) => hot.hashOf(n)
-  assert.equal((await hot.previousBlocks(19, known, 5)).at(-1)!.hash, '0xa19')
+  assert.equal((await hot.previousBlocks(19, known, 5)).at(-1)!.hash, hash('a', 19))
 
   // Within the answer's few seconds, a poll rebuilds the hot blocks on another branch.
   chain.reorg(18, 'b')
   await hot.poll()
   assert.deepEqual(
     (await hot.previousBlocks(19, known, 5)).map((b) => b.hash),
-    ['0xa15', '0xa16', '0xa17', '0xb18', '0xb19']
+    [hash('a', 15), hash('a', 16), hash('a', 17), hash('b', 18), hash('b', 19)]
   )
 })
 
@@ -265,11 +267,11 @@ test('a kept fork answer is not reused once the fork check no longer holds the r
   const { hot, base } = setup(chain, 15)
   await hot.poll()
   const known = (n: number) => hot.hashOf(n)
-  assert.equal((await hot.previousBlocks(19, known, 5)).at(-1)!.hash, '0xa19')
+  assert.equal((await hot.previousBlocks(19, known, 5)).at(-1)!.hash, hash('a', 19))
 
   // Block 19 is finalized on another branch and leaves what the fork check holds; it now asks the node.
   chain.reorg(18, 'b')
-  Object.assign(base, { height: 19, hash: '0xb19' })
+  Object.assign(base, { height: 19, hash: hash('b', 19) })
   assert.equal(known(19), undefined)
-  assert.equal((await hot.previousBlocks(19, known, 5)).at(-1)!.hash, '0xb19')
+  assert.equal((await hot.previousBlocks(19, known, 5)).at(-1)!.hash, hash('b', 19))
 })
