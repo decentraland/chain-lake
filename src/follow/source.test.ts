@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { DatasetConfig } from '../config'
 import { Registry } from '../discover'
 import { RpcCall, RpcClient, RpcError, RpcRejected } from './rpc'
-import { ForkedLog, getLogs, NodeBehind, rangeTooWide } from './fetch'
+import { fetchRange, ForkedLog, getLogs, NodeBehind, rangeTooWide } from './fetch'
 import { RpcSource } from './source'
 import { ScanLog } from '../receipts'
 
@@ -135,6 +135,53 @@ test('addresses are asked in groups the provider accepts', async () => {
   registry.contracts.push({ name: 'Other', address: '0x' + '0b'.repeat(20) })
   await s.range(10, 11)
   assert.deepEqual(calls.filter((c) => !c.endsWith(':1')), [])
+})
+
+// Replace just the header in one successful logs batch. The later header read stays canonical.
+function forkedBatch(height: number, maxRange?: number) {
+  const { client } = fakeRpc([], { maxRange })
+  const batch = client.batch.bind(client)
+  let changed = false
+  client.batch = async <T>(calls: RpcCall[]) => {
+    const rows = await batch<T>(calls)
+    if (!changed && calls[1]?.method === 'eth_getLogs' && calls[0].params[0] === hex(height) && Array.isArray(rows[1])) {
+      rows[0] = { number: hex(height), hash: '0xold' } as T
+      changed = true
+    }
+    return rows
+  }
+  return client
+}
+
+test('an empty logs batch from another fork cannot advance the range, and a fresh read succeeds', async () => {
+  const { s, saved, registry } = source(forkedBatch(20))
+  await assert.rejects(s.range(10, 20), ForkedLog)
+  assert.deepEqual(saved, [])
+  assert.equal(registry.height, 9)
+  const blocks = await s.range(10, 20)
+  assert.deepEqual(blocks.map(b => b.header.hash), ['0xhash20'])
+})
+
+test('checking several groups uses the existing range header only once', async () => {
+  const { client } = fakeRpc([])
+  const batch = client.batch.bind(client)
+  const headers: unknown[] = []
+  client.batch = async <T>(calls: RpcCall[]) => {
+    if (calls[1]?.method !== 'eth_getLogs') headers.push(...calls.map(c => c.params[0]))
+    return batch<T>(calls)
+  }
+  await fetchRange(client, [STATIC, FACTORY], 1, 10, 11)
+  assert.deepEqual(headers, [hex(11)])
+})
+
+test('a later address group cannot hide a fork in the first empty batch', async () => {
+  await assert.rejects(fetchRange(forkedBatch(11), [STATIC, FACTORY], 1, 10, 11, true), ForkedLog)
+})
+
+test('even an empty first half must agree with the header at its own upper bound', async () => {
+  await assert.rejects(fetchRange(forkedBatch(11, 2), [STATIC], 1, 10, 13), ForkedLog)
+  const blocks = await fetchRange(fakeRpc([], { maxRange: 2 }).client, [STATIC], 1, 10, 13)
+  assert.deepEqual(blocks.map(b => b.header.number), [13], 'verification alone does not publish an intermediate block')
 })
 
 test('a log whose block hash differs from its header is refused', async () => {
